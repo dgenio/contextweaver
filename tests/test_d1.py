@@ -258,3 +258,26 @@ def test_openapi_review(tmp_path: Path, capsys: pytest.CaptureFixture[str], edit
         assert (
             "original OpenAPI documents" if edit == "legacy" else "outside the routing projection"
         ) in report["reason"]
+
+
+def test_openapi_json_number_type_change_is_not_clean(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "api.json"
+    _write_openapi(path)
+    doc = json.loads(path.read_text())
+    schema = {"enum": ["NUMBER"]}
+    doc["paths"]["/invoices"]["get"]["responses"]["200"]["content"] = {
+        "application/json": {"schema": schema}
+    }
+    text = json.dumps(doc)
+    before, after = tmp_path / "before", tmp_path / "after"
+    # YAML 1.1 reads the JSON number 1e3 as the string "1e3".
+    path.write_text(text.replace('"NUMBER"', "1e3"))
+    assert main(["snapshot", str(path), "--source-type", "openapi", "-o", str(before)]) == 0
+    path.write_text(text.replace('"NUMBER"', '"1e3"'))
+    assert main(["snapshot", str(path), "--source-type", "openapi", "-o", str(after)]) == 0
+    status = main(["diff", str(before), str(after), "--check"])
+    report = json.loads(capsys.readouterr().out)
+    assert status == 1
+    assert report["disposition"] == "indeterminate"

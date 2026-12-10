@@ -99,10 +99,16 @@ def build_snapshot(path: Path, source_type: str) -> dict[str, Any]:
         raise CatalogError(f"cannot read {path}: {exc}") from exc
     source = {"type": source_type, "content_digest": _sha256(source_bytes)}
     if source_type == "openapi":
+        text = source_bytes.decode("utf-8")
         try:
-            document = yaml.safe_load(source_bytes.decode("utf-8"))
-        except yaml.YAMLError as exc:
-            raise CatalogError(f"Invalid OpenAPI spec in {path}: {exc}") from exc
+            # Parse JSON as JSON first: YAML 1.1 reads numbers such as 1e3 as
+            # strings, which would hide a scalar type change from the digest.
+            document = json.loads(text)
+        except json.JSONDecodeError:
+            try:
+                document = yaml.safe_load(text)
+            except yaml.YAMLError as exc:
+                raise CatalogError(f"Invalid OpenAPI spec in {path}: {exc}") from exc
         if not isinstance(document, dict):
             raise CatalogError("OpenAPI spec must be a mapping")
         items = openapi_spec_to_catalog(document).all()
