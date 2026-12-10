@@ -81,7 +81,7 @@ python3 -m contextweaver.d1 snapshot ./openapi.yaml --source-type openapi --outp
 python3 -m contextweaver.d1 diff ./capabilities.json ./capabilities-candidate.json
 ```
 
-Add `--check` only if you explicitly want any capability change to return exit
+Add `--check` only if you explicitly want a changed or indeterminate comparison to return exit
 code 1 in CI:
 
 ```bash
@@ -120,9 +120,12 @@ not execute discovered capabilities.
 for this experiment:
 
 - source type and SHA-256 digest of the source bytes;
+- an optional OpenAPI `source.document_digest` over the entire parsed document, with sorted object keys and preserved array order, when canonical JSON is available;
 - normalized capabilities in deterministic logical-ID order;
 - a SHA-256 digest of the canonical capability list;
 - the normalized fields already produced by the MCP/OpenAPI/native adapters.
+
+The capability digest covers only the routing projection. For example, a response type or inherited security requirement can change without a projected edit. With equal projections, identical OpenAPI bytes or equal document digests are clean (check exits 0). Otherwise the comparison is indeterminate, including for metadata-only edits. Older snapshots with differing bytes need regeneration from both original documents for canonical comparison. Visible capability edits always take precedence.
 
 It deliberately omits local paths, timestamps and hostnames so identical source
 bytes produce identical snapshot bytes on another machine.
