@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from contextweaver.d1 import (
     _validate_snapshot,
     build_snapshot,
@@ -164,3 +166,95 @@ def test_diff_check_exit_code_is_opt_in(tmp_path: Path) -> None:
     assert load_snapshot(before_snapshot)["schema"].endswith("@1")
     assert main(["diff", str(before_snapshot), str(after_snapshot)]) == 0
     assert main(["diff", str(before_snapshot), str(after_snapshot), "--check"]) == 1
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        "response",
+        "security",
+        "location",
+        "override",
+        "body_required",
+        "constraint",
+        "media",
+        "ref_sibling",
+        "recursive_ref",
+        "input_type",
+        "format",
+        "legacy",
+    ],
+)
+def test_openapi_review(tmp_path: Path, capsys: pytest.CaptureFixture[str], edit: str) -> None:
+    path = tmp_path / "api.json"
+    _write_openapi(path)
+    doc = json.loads(path.read_text())
+    item = doc["paths"]["/invoices"]
+    op = item["get"]
+    param = {"name": "q", "in": "query", "schema": {"type": "string"}}
+    op["parameters"] = [param]
+    body = {"type": "object", "properties": {"x": {"type": "string"}}}
+    content = {"application/json": {"schema": body}}
+    op["requestBody"] = {"content": content}
+    response = {"type": "string"}
+    op["responses"]["200"]["content"] = {"application/json": {"schema": response}}
+    doc["components"] = {"securitySchemes": {"auth": {"type": "http", "scheme": "bearer"}}}
+    doc["security"] = [{"auth": []}]
+    if edit == "location":
+        op["parameters"].append(dict(param, **{"in": "header"}))
+    if edit == "override":
+        item["parameters"] = [dict(param, required=True)]
+    if edit in {"ref_sibling", "recursive_ref"}:
+        ref = {"$ref": "#/components/schemas/Node"}
+        node = {"type": "object", "properties": {"next": dict(ref)}}
+        doc["components"]["schemas"] = {"Node": node}
+        param["schema"] = ref
+
+    before, after = tmp_path / "before", tmp_path / "after"
+
+    def snapshot(dest: Path) -> None:
+        assert main(["snapshot", str(path), "--source-type", "openapi", "-o", str(dest)]) == 0
+
+    path.write_text(json.dumps(doc))
+    snapshot(before)
+    if edit in {"response", "legacy"}:
+        response["type"] = "integer"
+    elif edit == "security":
+        doc["security"] = []
+    elif edit == "location":
+        param["schema"] = {"type": "integer"}
+    elif edit == "override":
+        param["required"] = True
+    elif edit == "body_required":
+        op["requestBody"]["required"] = True
+    elif edit == "constraint":
+        body["additionalProperties"] = False
+    elif edit == "media":
+        content["text/plain"] = {"schema": {"type": "string"}}
+    elif edit == "ref_sibling":
+        ref["description"] = "Sibling"
+    elif edit == "recursive_ref":
+        node["properties"]["next"]["description"] = "Recursive edge"
+    elif edit == "input_type":
+        param["schema"]["type"] = "integer"
+    path.write_text(json.dumps(doc, sort_keys=True, indent=2))
+    snapshot(after)
+    if edit == "legacy":
+        old = json.loads(before.read_text())
+        del old["source"]["document_digest"]
+        before.write_text(json.dumps(old))
+    status = main(["diff", str(before), str(after), "--check"])
+    report = json.loads(capsys.readouterr().out)
+    assert report["source_changed"]
+    assert status == int(edit != "format")
+    assert report["added"] == report["removed"] == []
+    assert report["has_changes"] == bool(report["changed"]) == (edit == "input_type")
+    if edit == "format":
+        assert report["disposition"] == "clean"
+    elif edit == "input_type":
+        assert report["disposition"] == "changed"
+    else:
+        assert report["disposition"] == "indeterminate"
+        assert (
+            "original OpenAPI documents" if edit == "legacy" else "outside the routing projection"
+        ) in report["reason"]

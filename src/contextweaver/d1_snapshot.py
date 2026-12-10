@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, cast
 
+import yaml
+
 from contextweaver.adapters.mcp import mcp_tool_to_selectable
-from contextweaver.adapters.openapi import load_openapi_catalog
+from contextweaver.adapters.openapi import openapi_spec_to_catalog
 from contextweaver.exceptions import CatalogError
 from contextweaver.routing.catalog import load_catalog
 from contextweaver.types import SelectableItem
@@ -55,8 +58,6 @@ def _load_source(path: Path, source_type: str) -> list[SelectableItem]:
         return load_catalog(path, on_invalid="raise")
     if source_type == "mcp":
         return _load_mcp_snapshot(path)
-    if source_type == "openapi":
-        return load_openapi_catalog(path).all()
     raise CatalogError(f"unsupported source type: {source_type!r}")
 
 
@@ -96,10 +97,28 @@ def build_snapshot(path: Path, source_type: str) -> dict[str, Any]:
         source_bytes = path.read_bytes()
     except OSError as exc:
         raise CatalogError(f"cannot read {path}: {exc}") from exc
-    capabilities = _capabilities(_load_source(path, source_type), source_type)
+    source = {"type": source_type, "content_digest": _sha256(source_bytes)}
+    if source_type == "openapi":
+        try:
+            document = yaml.safe_load(source_bytes.decode("utf-8"))
+        except yaml.YAMLError as exc:
+            raise CatalogError(f"Invalid OpenAPI spec in {path}: {exc}") from exc
+        if not isinstance(document, dict):
+            raise CatalogError("OpenAPI spec must be a mapping")
+        items = openapi_spec_to_catalog(document).all()
+        try:
+            encoded = _canonical_bytes(document)
+            # JSON coerces non-string YAML mapping keys. Reject lossy encodings.
+            if json.loads(encoded) == document:
+                source["document_digest"] = _sha256(encoded)
+        except (TypeError, ValueError, RecursionError):
+            pass
+    else:
+        items = _load_source(path, source_type)
+    capabilities = _capabilities(items, source_type)
     return {
         "schema": SNAPSHOT_SCHEMA,
-        "source": {"type": source_type, "content_digest": _sha256(source_bytes)},
+        "source": source,
         "capability_digest": _sha256(_canonical_bytes(capabilities)),
         "capabilities": capabilities,
     }
@@ -117,6 +136,11 @@ def _validate_snapshot(snapshot: object) -> list[str]:
     else:
         if source.get("type") not in {"native", "mcp", "openapi"}:
             problems.append("source.type must be native, mcp, or openapi")
+        if "document_digest" in source and not (
+            isinstance(source["document_digest"], str)
+            and re.fullmatch(r"sha256:[0-9a-f]{64}", source["document_digest"])
+        ):
+            problems.append("source.document_digest must be a sha256 digest")
         digest = source.get("content_digest")
         if not isinstance(digest, str) or not digest.startswith("sha256:"):
             problems.append("source.content_digest must be a sha256 digest")
@@ -236,15 +260,32 @@ def diff_snapshots(before: dict[str, Any], after: dict[str, Any]) -> dict[str, A
                     "paths": paths,
                 }
             )
+    left, right = before["source"], after["source"]
+    source_changed = any(left[key] != right[key] for key in ("type", "content_digest"))
+    has_changes = bool(added or removed or changed)
+    disposition = "changed" if has_changes else "clean"
+    reason = None
+    if not has_changes and source_changed and left["type"] == right["type"] == "openapi":
+        if not left.get("document_digest") or not right.get("document_digest"):
+            disposition = "indeterminate"
+            reason = (
+                "Canonical comparison is unavailable. Regenerate both snapshots "
+                "from their original OpenAPI documents."
+            )
+        elif left["document_digest"] != right["document_digest"]:
+            disposition = "indeterminate"
+            reason = "The OpenAPI document changed outside the routing projection."
     return {
         "schema": "contextweaver.capability-diff@1",
         "before_digest": before["capability_digest"],
         "after_digest": after["capability_digest"],
-        "source_changed": before["source"] != after["source"],
+        "source_changed": source_changed,
         "added": added,
         "removed": removed,
         "changed": changed,
-        "has_changes": bool(added or removed or changed),
+        "has_changes": has_changes,
+        "disposition": disposition,
+        "reason": reason,
     }
 
 

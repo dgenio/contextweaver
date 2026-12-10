@@ -54,7 +54,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 def _cmd_diff(args: argparse.Namespace) -> int:
     report = diff_snapshots(load_snapshot(args.before), load_snapshot(args.after))
     _write_json(None, report)
-    return 1 if args.check and report["has_changes"] else 0
+    return 1 if args.check and report["disposition"] != "clean" else 0
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
@@ -94,7 +94,7 @@ def _parser() -> argparse.ArgumentParser:
     diff.add_argument(
         "--check",
         action="store_true",
-        help="Exit 1 when a capability change is present; useful as an explicit CI gate.",
+        help="Exit 1 for changed or indeterminate comparisons.",
     )
     diff.set_defaults(func=_cmd_diff)
 
